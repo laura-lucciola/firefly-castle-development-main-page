@@ -1,0 +1,110 @@
+name: Refresh PR and resolve lockfile conflicts
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Pull request number to refresh
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  pull-requests: read
+
+concurrency:
+  group: refresh-pr-${{ inputs.pr_number }}
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24.x
+
+      - name: Validate pull request
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          if [[ ! "$PR_NUMBER" =~ ^[0-9]+$ ]]; then
+            echo "::error::Pull request number must be numeric."
+            exit 1
+          fi
+
+          pr="$(gh api "repos/$REPOSITORY/pulls/$PR_NUMBER")"
+          state="$(jq -r '.state' <<<"$pr")"
+          head_repository="$(jq -r '.head.repo.full_name // ""' <<<"$pr")"
+          base_repository="$(jq -r '.base.repo.full_name' <<<"$pr")"
+
+          if [[ "$state" != "open" ]]; then
+            echo "::error::Pull request #$PR_NUMBER is not open."
+            exit 1
+          fi
+          if [[ "$head_repository" != "$REPOSITORY" || "$base_repository" != "$REPOSITORY" ]]; then
+            echo "::error::Only pull requests within this repository can be refreshed."
+            exit 1
+          fi
+
+          echo "head_ref=$(jq -r '.head.ref' <<<"$pr")" >> "$GITHUB_OUTPUT"
+          echo "base_ref=$(jq -r '.base.ref' <<<"$pr")" >> "$GITHUB_OUTPUT"
+
+      - name: Merge base and resolve package-lock conflicts
+        env:
+          HEAD_REF: ${{ steps.pr.outputs.head_ref }}
+          BASE_REF: ${{ steps.pr.outputs.base_ref }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+        run: |
+          set -euo pipefail
+
+          git fetch --no-tags origin \
+            "refs/heads/$BASE_REF:refs/remotes/origin/pr-base" \
+            "refs/heads/$HEAD_REF:refs/remotes/origin/pr-head"
+          git checkout -B refresh-pr refs/remotes/origin/pr-head
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if git merge-base --is-ancestor refs/remotes/origin/pr-base HEAD; then
+            echo "Pull request #$PR_NUMBER already contains the base branch."
+            exit 0
+          fi
+
+          if git merge --no-ff --no-commit refs/remotes/origin/pr-base; then
+            echo "Base branch merged without conflicts."
+          else
+            conflicts="$(git diff --name-only --diff-filter=U)"
+            if [[ "$conflicts" != "package-lock.json" ]]; then
+              if git rev-parse -q --verify MERGE_HEAD >/dev/null; then
+                git merge --abort
+              fi
+              echo "::error::Refresh stopped; only package-lock.json conflicts can be resolved automatically. Conflicts: ${conflicts:-none}"
+              exit 1
+            fi
+
+            npm install --package-lock-only --ignore-scripts --no-audit --no-fund
+            git add package-lock.json
+          fi
+
+          if [[ -n "$(git diff --name-only --diff-filter=U)" ]]; then
+            echo "::error::Unresolved merge conflicts remain."
+            exit 1
+          fi
+
+          npm ci --ignore-scripts --no-audit --no-fund
+          git diff --check
+          if ! git diff --cached --quiet || ! git diff --quiet; then
+            git commit -m "chore: refresh PR #$PR_NUMBER from base"
+          else
+            echo "Refresh already committed; nothing new to commit."
+          fi
+          git push origin "HEAD:refs/heads/$HEAD_REF"
