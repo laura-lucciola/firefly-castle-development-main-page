@@ -76,24 +76,23 @@ jobs:
 
           if git merge-base --is-ancestor refs/remotes/origin/pr-base HEAD; then
             echo "Pull request #$PR_NUMBER already contains the base branch."
-            exit 0
-          fi
-
-          if git merge --no-ff --no-commit refs/remotes/origin/pr-base; then
-            echo "Base branch merged without conflicts."
           else
-            conflicts="$(git diff --name-only --diff-filter=U)"
-            if [[ "$conflicts" != "package-lock.json" ]]; then
-              if git rev-parse -q --verify MERGE_HEAD >/dev/null; then
-                git merge --abort
+            if git merge --no-ff --no-commit refs/remotes/origin/pr-base; then
+              echo "Base branch merged without conflicts."
+            else
+              conflicts="$(git diff --name-only --diff-filter=U)"
+              if [[ "$conflicts" != "package-lock.json" ]]; then
+                if git rev-parse -q --verify MERGE_HEAD >/dev/null; then
+                  git merge --abort
+                fi
+                echo "::error::Refresh stopped; only package-lock.json conflicts can be resolved automatically. Conflicts: ${conflicts:-none}"
+                exit 1
               fi
-              echo "::error::Refresh stopped; only package-lock.json conflicts can be resolved automatically. Conflicts: ${conflicts:-none}"
-              exit 1
             fi
-
-            npm install --package-lock-only --ignore-scripts --no-audit --no-fund
-            git add package-lock.json
           fi
+
+          npm install --package-lock-only --ignore-scripts --no-audit --no-fund
+          git add package-lock.json
 
           if [[ -n "$(git diff --name-only --diff-filter=U)" ]]; then
             echo "::error::Unresolved merge conflicts remain."
